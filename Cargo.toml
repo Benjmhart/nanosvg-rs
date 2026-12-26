@@ -1,0 +1,21 @@
+[package]
+name = "nanosvg-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Safe Rust port of Mikko Mononen's nanosvg SVG parser and rasterizer"
+license = "Zlib"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "nanosvg_rs"
+path = "src/lib.rs"
+
+[features]
+default = ["c-oracle"]
+c-oracle = []
+
+[dependencies]
+
+[dev-dependencies]
