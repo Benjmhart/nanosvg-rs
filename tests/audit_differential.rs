@@ -140,7 +140,7 @@ fn weird_num(rng: &mut Rng) -> String {
 }
 
 fn unit_suffix(rng: &mut Rng) -> &'static str {
-    *rng.pick(&[
+    rng.pick(&[
         "", "", "", "px", "pt", "pc", "mm", "cm", "in", "%", "em", "ex",
     ])
 }
@@ -371,7 +371,7 @@ fn points_data(rng: &mut Rng) -> String {
 }
 
 fn paint_order_val(rng: &mut Rng) -> &'static str {
-    *rng.pick(&[
+    rng.pick(&[
         "normal",
         "fill stroke markers",
         "fill markers stroke",
