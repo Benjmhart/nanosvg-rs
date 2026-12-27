@@ -8,9 +8,29 @@ use std::ptr;
 
 extern "C" {
     fn oracle_parse(data: *const u8, len: usize, units: *const c_char, dpi: f32) -> *mut c_void;
+    fn oracle_parse_file(filename: *const c_char, units: *const c_char, dpi: f32) -> *mut c_void;
+    fn oracle_duplicate_path_dump(
+        image: *const c_void,
+        shape_idx: usize,
+        path_idx: usize,
+        out_len: *mut usize,
+    ) -> *mut u8;
     fn oracle_free_image(image: *mut c_void);
     fn oracle_dump_image(image: *const c_void, out_len: *mut usize) -> *mut u8;
     fn oracle_free_buf(buf: *mut u8);
+    fn oracle_create_rasterizer() -> *mut c_void;
+    fn oracle_delete_rasterizer(rast: *mut c_void);
+    fn oracle_rasterize_with(
+        rast: *mut c_void,
+        image: *const c_void,
+        tx: f32,
+        ty: f32,
+        scale: f32,
+        dst: *mut u8,
+        w: i32,
+        h: i32,
+        stride: i32,
+    );
     fn oracle_rasterize(
         image: *const c_void,
         tx: f32,
@@ -40,6 +60,36 @@ impl OracleImage {
         };
         assert!(!raw.is_null(), "C oracle nsvgParse returned NULL");
         OracleImage { raw }
+    }
+
+    pub fn parse_file(path: &std::path::Path, units: &str, dpi: f32) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let cp = CString::new(path.as_os_str().as_bytes()).expect("path must not contain NUL");
+        let cu = CString::new(units).expect("units must not contain NUL");
+        let raw = unsafe {
+            oracle_parse_file(
+                cp.as_ptr() as *const c_char,
+                cu.as_ptr() as *const c_char,
+                dpi,
+            )
+        };
+        if raw.is_null() {
+            None
+        } else {
+            Some(OracleImage { raw })
+        }
+    }
+
+    pub fn duplicate_path_dump(&self, shape_idx: usize, path_idx: usize) -> Vec<u8> {
+        let mut len = 0usize;
+        let p = unsafe { oracle_duplicate_path_dump(self.raw, shape_idx, path_idx, &mut len) };
+        assert!(
+            !p.is_null() && len > 0,
+            "C oracle nsvgDuplicatePath failed for shape {shape_idx} path {path_idx}"
+        );
+        let out = unsafe { std::slice::from_raw_parts(p, len).to_vec() };
+        unsafe { oracle_free_buf(p) };
+        out
     }
 
     pub fn dump(&self) -> Vec<u8> {
@@ -107,6 +157,52 @@ impl Drop for OracleImage {
     }
 }
 
+pub struct OracleRasterizer {
+    raw: *mut c_void,
+}
+
+impl OracleRasterizer {
+    pub fn new() -> Self {
+        let raw = unsafe { oracle_create_rasterizer() };
+        assert!(!raw.is_null(), "C oracle nsvgCreateRasterizer failed");
+        OracleRasterizer { raw }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_into(
+        &mut self,
+        image: &OracleImage,
+        tx: f32,
+        ty: f32,
+        scale: f32,
+        dst: &mut [u8],
+        w: usize,
+        h: usize,
+        stride: usize,
+    ) {
+        assert!(dst.len() >= h * stride);
+        unsafe {
+            oracle_rasterize_with(
+                self.raw,
+                image.raw,
+                tx,
+                ty,
+                scale,
+                dst.as_mut_ptr(),
+                w as i32,
+                h as i32,
+                stride as i32,
+            );
+        }
+    }
+}
+
+impl Drop for OracleRasterizer {
+    fn drop(&mut self) {
+        unsafe { oracle_delete_rasterizer(self.raw) };
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Canonical serializer shared with oracle.c's oracle_dump_image.
 
@@ -123,9 +219,17 @@ fn push_f32(out: &mut Vec<u8>, v: f32) {
 }
 
 fn push_str(out: &mut Vec<u8>, s: &[u8]) {
-    let n = s.iter().position(|&b| b == 0).unwrap_or(s.len()).min(64);
-    push_u32(out, n as u32);
-    out.extend_from_slice(&s[..n]);
+    assert!(
+        !s.contains(&0),
+        "Rust string field contains embedded NUL byte: {s:?}"
+    );
+    assert!(
+        s.len() < 64,
+        "Rust string field exceeds C char[64] NUL-terminated limit (len={}): {s:?}",
+        s.len()
+    );
+    push_u32(out, s.len() as u32);
+    out.extend_from_slice(s);
 }
 
 fn push_gradient(out: &mut Vec<u8>, g: &nanosvg_rs::Gradient, kind: i8) {
@@ -147,6 +251,10 @@ fn push_gradient(out: &mut Vec<u8>, g: &nanosvg_rs::Gradient, kind: i8) {
 fn push_paint(out: &mut Vec<u8>, p: &nanosvg_rs::Paint) {
     push_i32(out, p.kind as i32);
     if p.kind == nanosvg_rs::NSVG_PAINT_COLOR {
+        assert!(
+            p.gradient.is_none(),
+            "color paint must not carry a gradient"
+        );
         push_u32(out, p.color);
     } else if p.kind == nanosvg_rs::NSVG_PAINT_LINEAR_GRADIENT
         || p.kind == nanosvg_rs::NSVG_PAINT_RADIAL_GRADIENT
@@ -158,8 +266,34 @@ fn push_paint(out: &mut Vec<u8>, p: &nanosvg_rs::Paint) {
             out.push(0);
         }
     } else {
+        assert!(
+            p.gradient.is_none(),
+            "non-gradient paint kind {} must not carry a gradient",
+            p.kind
+        );
         out.push(0);
     }
+}
+
+/// Byte-for-byte equivalent to `oracle_duplicate_path_dump`.
+pub fn encode_path(path: &nanosvg_rs::Path) -> Vec<u8> {
+    assert_eq!(
+        path.pts.len() % 2,
+        0,
+        "path.pts length {} is not even",
+        path.pts.len()
+    );
+    let mut out = Vec::new();
+    out.extend_from_slice(b"NSP1");
+    push_u32(&mut out, (path.pts.len() / 2) as u32);
+    for &v in &path.pts {
+        push_f32(&mut out, v);
+    }
+    out.push(u8::from(path.closed));
+    for &v in &path.bounds {
+        push_f32(&mut out, v);
+    }
+    out
 }
 
 /// Byte-for-byte equivalent to `oracle_dump_image`.
@@ -196,6 +330,12 @@ pub fn encode_image(img: &nanosvg_rs::Image) -> Vec<u8> {
         }
         push_u32(&mut out, shape.paths.len() as u32);
         for path in &shape.paths {
+            assert_eq!(
+                path.pts.len() % 2,
+                0,
+                "path.pts length {} is not even",
+                path.pts.len()
+            );
             push_u32(&mut out, (path.pts.len() / 2) as u32);
             for &v in &path.pts {
                 push_f32(&mut out, v);

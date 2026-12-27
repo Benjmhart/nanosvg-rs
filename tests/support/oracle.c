@@ -148,8 +148,59 @@ void* oracle_parse(const unsigned char* data, size_t len, const char* units, flo
     return image;
 }
 
+void* oracle_parse_file(const char* filename, const char* units, float dpi) {
+    return nsvgParseFromFile(filename, units, dpi);
+}
+
+unsigned char* oracle_duplicate_path_dump(const void* image_ptr, size_t shape_idx,
+                                          size_t path_idx, size_t* out_len) {
+    const NSVGimage* image = (const NSVGimage*)image_ptr;
+    const NSVGshape* shape;
+    const NSVGpath* path;
+    NSVGpath* dup;
+    Dump d = {NULL, 0, 0};
+    size_t i;
+    int j;
+
+    *out_len = 0;
+    if (image == NULL) return NULL;
+    shape = image->shapes;
+    for (i = 0; i < shape_idx && shape != NULL; i++) shape = shape->next;
+    if (shape == NULL) return NULL;
+    path = shape->paths;
+    for (i = 0; i < path_idx && path != NULL; i++) path = path->next;
+    if (path == NULL) return NULL;
+
+    dup = nsvgDuplicatePath((NSVGpath*)path);
+    if (dup == NULL) return NULL;
+
+    dump_bytes(&d, "NSP1", 4);
+    dump_u32(&d, (uint32_t)dup->npts);
+    for (j = 0; j < dup->npts * 2; j++) dump_f32(&d, dup->pts[j]);
+    dump_u8(&d, (uint8_t)(dup->closed != 0));
+    for (j = 0; j < 4; j++) dump_f32(&d, dup->bounds[j]);
+
+    free(dup->pts);
+    free(dup);
+    *out_len = d.len;
+    return d.data;
+}
+
 void oracle_free_image(void* image) {
     if (image != NULL) nsvgDelete((NSVGimage*)image);
+}
+
+void* oracle_create_rasterizer(void) {
+    return nsvgCreateRasterizer();
+}
+
+void oracle_delete_rasterizer(void* rast) {
+    if (rast != NULL) nsvgDeleteRasterizer((NSVGrasterizer*)rast);
+}
+
+void oracle_rasterize_with(void* rast, const void* image_ptr, float tx, float ty, float scale,
+                           unsigned char* dst, int w, int h, int stride) {
+    nsvgRasterize((NSVGrasterizer*)rast, (NSVGimage*)image_ptr, tx, ty, scale, dst, w, h, stride);
 }
 
 int oracle_rasterize(const void* image_ptr, float tx, float ty, float scale,
