@@ -163,7 +163,9 @@ fn recursive_and_deep_class_styles_terminate() {
 
 #[test]
 fn parse_file_is_a_thin_wrapper() {
-    let path = std::env::temp_dir().join(format!("nanosvg-rs-test-{}.svg", std::process::id()));
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&dir).expect("create target tmpdir");
+    let path = dir.join(format!("nanosvg-rs-test-{}.svg", std::process::id()));
     std::fs::write(
         &path,
         br#"<svg width="7" height="9"><path d="M0 0L1 1" fill="red"/></svg>"#,
@@ -178,10 +180,6 @@ fn parse_file_is_a_thin_wrapper() {
     );
     assert_eq!(from_file, direct);
 
-    let missing = parse_file(
-        std::env::temp_dir().join("nanosvg-rs-definitely-missing.svg"),
-        "px",
-        96.0,
-    );
+    let missing = parse_file(dir.join("nanosvg-rs-definitely-missing.svg"), "px", 96.0);
     assert!(missing.is_err());
 }
