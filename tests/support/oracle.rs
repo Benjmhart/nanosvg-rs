@@ -67,7 +67,11 @@ impl OracleImage {
         let cp = CString::new(path.as_os_str().as_bytes()).expect("path must not contain NUL");
         let cu = CString::new(units).expect("units must not contain NUL");
         let raw = unsafe {
-            oracle_parse_file(cp.as_ptr() as *const c_char, cu.as_ptr() as *const c_char, dpi)
+            oracle_parse_file(
+                cp.as_ptr() as *const c_char,
+                cu.as_ptr() as *const c_char,
+                dpi,
+            )
         };
         if raw.is_null() {
             None
