@@ -14,6 +14,7 @@ use nanosvg_rs::{duplicate_path, parse, parse_file, Rasterizer};
 
 const SEED: u64 = 0x6175_6469_745f_7136;
 const CASES: usize = 50_000;
+const MIN_RASTER_COMPARED: usize = 30_000;
 const MAX_RUST_TIME: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
@@ -801,11 +802,56 @@ fn root_attrs(rng: &mut Rng) -> String {
     s
 }
 
-fn generate_case(index: usize) -> (Vec<u8>, bool) {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SkipReason {
+    RawOddEncoding,
+    HugeDimensions,
+    MutatedTransformKeyword,
+    NonFiniteGeometry,
+    LargeGeometry,
+}
+
+#[derive(Default)]
+struct SkipCounts {
+    raw_odd_encoding: usize,
+    huge_dimensions: usize,
+    mutated_transform_keyword: usize,
+    non_finite_geometry: usize,
+    large_geometry: usize,
+}
+
+impl SkipCounts {
+    fn record(&mut self, reason: SkipReason) {
+        match reason {
+            SkipReason::RawOddEncoding => self.raw_odd_encoding += 1,
+            SkipReason::HugeDimensions => self.huge_dimensions += 1,
+            SkipReason::MutatedTransformKeyword => self.mutated_transform_keyword += 1,
+            SkipReason::NonFiniteGeometry => self.non_finite_geometry += 1,
+            SkipReason::LargeGeometry => self.large_geometry += 1,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.raw_odd_encoding
+            + self.huge_dimensions
+            + self.mutated_transform_keyword
+            + self.non_finite_geometry
+            + self.large_geometry
+    }
+}
+
+fn has_transform_keyword(bytes: &[u8]) -> bool {
+    const KEYWORDS: [&[u8]; 5] = [b"matrix", b"scale(", b"rotat", b"trans", b"skew"];
+    KEYWORDS
+        .iter()
+        .any(|kw| bytes.windows(kw.len()).any(|w| w == *kw))
+}
+
+fn generate_case(index: usize) -> (Vec<u8>, Option<SkipReason>) {
     let mut rng = Rng::new(SEED ^ ((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
     let mode = index % 10;
 
-    // Raw odd-encoding bytes (no transform keywords).
+    // Raw odd-encoding bytes.
     if mode == 9 && rng.chance(40) {
         let mut bytes = Vec::new();
         if rng.chance(50) {
@@ -830,24 +876,24 @@ fn generate_case(index: usize) -> (Vec<u8>, bool) {
             };
             bytes.push(b);
         }
-        return (bytes, false);
+        return (bytes, Some(SkipReason::RawOddEncoding));
     }
 
-    // Extreme sizes / deep nesting / many attributes (parse checked; rasterize only when bounded).
+    // Extreme sizes / deep nesting / many attributes.
     if mode == 8 {
         return match rng.below(4) {
             0 => {
                 // Zero-size document & zero-size shapes.
                 let doc = b"<svg width=\"0\" height=\"0\" viewBox=\"0 0 0 0\"><rect x=\"0\" y=\"0\" width=\"0\" height=\"0\" fill=\"red\"/><circle cx=\"0\" cy=\"0\" r=\"0\" stroke=\"blue\"/></svg>";
-                (doc.to_vec(), true)
+                (doc.to_vec(), None)
             }
             1 => {
-                // Huge dimensions & coordinates (parse-only comparison with C).
+                // Huge dimensions & coordinates.
                 let big = *rng.pick(&["1e20", "1e38", "-1e38", "1e15"]);
                 let doc = format!(
                     "<svg width=\"{big}\" height=\"{big}\"><path d=\"M0 0L{big} {big}\" fill=\"red\" stroke=\"blue\" stroke-width=\"2\"/></svg>"
                 );
-                (doc.into_bytes(), false)
+                (doc.into_bytes(), Some(SkipReason::HugeDimensions))
             }
             2 => {
                 // Deep nesting beyond fixed attribute stack cap (128).
@@ -861,7 +907,7 @@ fn generate_case(index: usize) -> (Vec<u8>, bool) {
                     s.push_str("</g>");
                 }
                 s.push_str("</svg>");
-                (s.into_bytes(), true)
+                (s.into_bytes(), None)
             }
             _ => {
                 // Many attributes approaching/exceeding NSVG_XML_MAX_ATTRIBS (256).
@@ -871,7 +917,7 @@ fn generate_case(index: usize) -> (Vec<u8>, bool) {
                     s.push_str(&format!(" data-a{k}=\"v{k}\""));
                 }
                 s.push_str(" fill=\"green\"/></svg>");
-                (s.into_bytes(), true)
+                (s.into_bytes(), None)
             }
         };
     }
@@ -961,19 +1007,11 @@ fn generate_case(index: usize) -> (Vec<u8>, bool) {
                 bytes.remove(pos);
             }
         }
-        // Guard against random mutation forming a partial transform keyword.
-        if bytes.windows(6).any(|w| {
-            w == b"matrix"
-                || w == b"scale("
-                || w == b"rotat"
-                || w == b"trans"
-                || w == b"skewX"
-                || w == b"skewY"
-        }) {
-            return (bytes, false);
+        if has_transform_keyword(&bytes) {
+            return (bytes, Some(SkipReason::MutatedTransformKeyword));
         }
     }
-    (bytes, true)
+    (bytes, None)
 }
 
 #[test]
@@ -998,10 +1036,12 @@ fn audit_differential_50k() {
     let mut dup_checks = 0usize;
     let mut file_checks = 0usize;
     let mut rast_checks = 0usize;
+    let mut skips = SkipCounts::default();
+    let mut scale_swaps = 0usize;
 
     let suite_start = Instant::now();
     for case in 0..CASES {
-        let (bytes, do_raster) = generate_case(case);
+        let (bytes, gen_skip) = generate_case(case);
         let units = units_table[case % units_table.len()];
         let dpi = dpi_table[case % dpi_table.len()];
         let w = 8 + (case % 17);
@@ -1062,20 +1102,43 @@ fn audit_differential_50k() {
                 }
             }
 
-            if do_raster
-                && rust.shapes.iter().all(|s| {
-                    s.bounds.iter().all(|v| v.is_finite() && v.abs() < 1e4)
-                        && s.paths
-                            .iter()
-                            .all(|p| p.pts.iter().all(|v| v.is_finite() && v.abs() < 1e4))
-                })
-            {
+            // Inputs outside the domain the C oracle handles deterministically are
+            // parsed by both sides but not rasterized; they are counted and bounded below.
+            let skip_reason = gen_skip.or_else(|| {
+                let mut has_non_finite = false;
+                let mut has_large = false;
+                for s in &rust.shapes {
+                    for &v in s
+                        .bounds
+                        .iter()
+                        .chain(s.paths.iter().flat_map(|p| p.pts.iter()))
+                    {
+                        if !v.is_finite() {
+                            has_non_finite = true;
+                        } else if v.abs() >= 1e4 {
+                            has_large = true;
+                        }
+                    }
+                }
+                if has_non_finite {
+                    Some(SkipReason::NonFiniteGeometry)
+                } else if has_large {
+                    Some(SkipReason::LargeGeometry)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(reason) = skip_reason {
+                skips.record(reason);
+            } else {
                 let eff_scale = if scale < 0.0
                     && rust
                         .shapes
                         .iter()
                         .any(|s| s.stroke_width < 0.0 && s.stroke_dash_count > 0)
                 {
+                    scale_swaps += 1;
                     scale.abs()
                 } else {
                     scale
@@ -1137,8 +1200,30 @@ fn audit_differential_50k() {
         }
     }
     let _ = std::fs::remove_file(&sample_path);
+    let total_skipped = skips.total();
     println!(
-        "audit_differential passed: cases={CASES} raster={rast_checks} duplicate_path={dup_checks} parse_file={file_checks} elapsed={:.2}s",
+        "audit_differential: cases={CASES} raster={rast_checks} skipped={total_skipped} \
+         (raw_odd_encoding={} huge_dimensions={} mutated_transform_keyword={} \
+         non_finite_geometry={} large_geometry={}) scale_swaps={scale_swaps} \
+         duplicate_path={dup_checks} parse_file={file_checks} elapsed={:.2}s",
+        skips.raw_odd_encoding,
+        skips.huge_dimensions,
+        skips.mutated_transform_keyword,
+        skips.non_finite_geometry,
+        skips.large_geometry,
         suite_start.elapsed().as_secs_f64()
+    );
+    assert_eq!(
+        rast_checks + total_skipped,
+        CASES,
+        "rasterized + skipped must equal total cases"
+    );
+    assert!(
+        rast_checks >= MIN_RASTER_COMPARED,
+        "rasterize compared on {rast_checks} cases, below required floor of {MIN_RASTER_COMPARED}"
+    );
+    assert!(
+        scale_swaps * 100 < CASES,
+        "negative-scale adjustment occurred on {scale_swaps}/{CASES} cases (>= 1%)"
     );
 }
