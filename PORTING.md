@@ -75,12 +75,15 @@ Where the Rust code computes the same expression as the C code in `f32` (the
 whole rasterizer, transforms, paint math), results are bit-identical, and the
 differential tests require byte-identical raster output.
 
-One place they can differ: numbers. The C `nsvg__atof` is `strtod` on a
-NUL-terminated buffer, cast to `float`; the Rust `atof` parses the integer
-parts exactly (in `u128`/`i64`), computes the fraction and exponent in `f64`
-(`10.0_f64.powf(exp)`), and rounds once to `f32`. Different rounding paths can
-differ by up to 1 ulp for rare inputs (huge exponents, subnormal boundaries,
-trailing-digit cases). This port makes no epsilon allowance: any observed
+Numbers follow the same algorithm on both sides. The C `nsvg__atof` does not
+use `strtod`; it rolls a locale-independent parser that scans the integer and
+fractional digit sequences with `strtoll`, scans an optional exponent with
+`strtol`, scales the fraction and exponent in `double` via `pow(10.0, ...)`,
+and returns `res * sign` (cast to `float` by callers). The Rust `atof` mirrors
+that structure directly (`scan_i64` in `u128`/`i64` with saturation, `f64`
+arithmetic using `10.0_f64.powf(...)`, cast to `f32` by callers), so results
+match bit for bit except where platform `long` width or `libm` `pow` rounding
+could differ on edge inputs. This port makes no epsilon allowance: any observed
 difference is a finding. On the shipped corpus (20,000 generated documents plus
 the upstream examples, at 3 scales each) parse dumps and raster bytes are
 bit-identical to C; if a 1-ulp case ever appears it will be minimized,
