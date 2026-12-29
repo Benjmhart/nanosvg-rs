@@ -9,6 +9,7 @@
 //! host never accepts a sub-floor timing and the ratio keeps its meaning.
 
 use std::hint::black_box;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nanosvg_rs::{Image, Rasterizer};
@@ -206,8 +207,13 @@ fn run_parse_shape(shape: Shape) {
     );
 }
 
+/// The timing tests share one lock: run in parallel they load each other and
+/// skew t(8n)/t(n) (seen in libucl-rs, same harness: up to 37.8 parallel vs 18.9 serial).
+static TIMING: Mutex<()> = Mutex::new(());
+
 #[test]
 fn bounded_work_parse() {
+    let _serial = TIMING.lock().unwrap_or_else(|e| e.into_inner());
     for shape in [
         Shape::ManyShapes,
         Shape::VeryLongPath,
@@ -250,6 +256,7 @@ fn best_raster(image: &Image, side: usize, batch: usize, repeats: usize) -> Dura
 
 #[test]
 fn bounded_work_raster_large_image_few_shapes() {
+    let _serial = TIMING.lock().unwrap_or_else(|e| e.into_inner());
     let image = nanosvg_rs::parse(RASTER_SVG, "px", 96.0);
     assert!(image.shapes.len() <= 4);
     let max_side = 2048usize;
