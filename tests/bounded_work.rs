@@ -2,6 +2,11 @@
 //!
 //! Each shape is timed at n and 8n; n is calibrated so parsing or rasterizing
 //! takes at least 5 ms. The asserted bound is t(8n) <= 32 * t(n).
+//!
+//! Host speed: n grows only up to a cap that keeps 8n inside the size limits.
+//! When even the cap is faster than the floor, both n and 8n are timed as a
+//! batch of k runs, k doubling until the n batch meets the floor, so a fast
+//! host never accepts a sub-floor timing and the ratio keeps its meaning.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -124,31 +129,47 @@ fn many_path_commands(n: usize) -> Vec<u8> {
     s.into_bytes()
 }
 
-fn parse_once(input: &[u8]) -> Duration {
+const FLOOR: Duration = Duration::from_millis(5);
+const TARGET: Duration = Duration::from_millis(6);
+const MAX_BATCH: usize = 1 << 16;
+
+fn parse_once(input: &[u8], batch: usize) -> Duration {
     let start = Instant::now();
-    let image = nanosvg_rs::parse(input, "px", 96.0);
-    let elapsed = start.elapsed();
-    black_box(image);
-    elapsed
+    for _ in 0..batch {
+        black_box(nanosvg_rs::parse(black_box(input), "px", 96.0));
+    }
+    start.elapsed()
 }
 
-fn best_parse(input: &[u8], repeats: usize) -> Duration {
-    let mut best = Duration::MAX;
-    for _ in 0..repeats {
-        let t = parse_once(input);
-        if t < best {
-            best = t;
+fn best_parse(input: &[u8], batch: usize, repeats: usize) -> Duration {
+    (0..repeats)
+        .map(|_| parse_once(input, batch))
+        .min()
+        .unwrap()
+}
+
+/// Best-of-3 time of a batch of `batch` runs, doubling `batch` until it meets
+/// FLOOR. Returns the batch used, so 8n is timed with the same batch.
+fn time_at_floor(mut batch: usize, mut time: impl FnMut(usize) -> Duration) -> (usize, Duration) {
+    loop {
+        let t = time(batch);
+        if t >= FLOOR {
+            return (batch, t);
         }
+        assert!(
+            batch < MAX_BATCH,
+            "batch {batch} still under {FLOOR:?}: timer broken?"
+        );
+        batch *= 2;
     }
-    best
 }
 
 fn calibrate(shape: Shape) -> (usize, Vec<u8>) {
     let mut n = shape.initial_n();
     loop {
         let input = shape.build(n);
-        let t = best_parse(&input, 2);
-        if t >= Duration::from_millis(6) || n >= shape.max_n() {
+        let t = best_parse(&input, 1, 2);
+        if t >= TARGET || n >= shape.max_n() {
             return (n, input);
         }
         n = (n * 2).min(shape.max_n());
@@ -157,20 +178,21 @@ fn calibrate(shape: Shape) -> (usize, Vec<u8>) {
 
 fn run_parse_shape(shape: Shape) {
     let (n, input) = calibrate(shape);
-    let t_n = best_parse(&input, 3);
+    let (batch, t_n) = time_at_floor(1, |k| best_parse(&input, k, 3));
     assert!(
-        t_n >= Duration::from_millis(5),
+        t_n >= FLOOR,
         "{}: n={n} must require at least 5 ms, got {:.3} ms",
         shape.name(),
         t_n.as_secs_f64() * 1e3
     );
     let input_8n = shape.build(n * 8);
-    let t_8n = best_parse(&input_8n, 3);
+    let t_8n = best_parse(&input_8n, batch, 3);
     let ratio = t_8n.as_secs_f64() / t_n.as_secs_f64();
     println!(
-        "bounded-work parse shape={} n={} t_n_ms={:.3} t_8n_ms={:.3} ratio={:.2}",
+        "bounded-work parse shape={} n={} batch={} t_n_ms={:.3} t_8n_ms={:.3} ratio={:.2}",
         shape.name(),
         n,
+        batch,
         t_n.as_secs_f64() * 1e3,
         t_8n.as_secs_f64() * 1e3,
         ratio
@@ -203,30 +225,27 @@ const RASTER_SVG: &[u8] = br##"<svg width="100" height="100">
 <path d="M10 50 C 30 10, 70 90, 90 50" fill="none" stroke="#ffffff" stroke-width="3"/>
 </svg>"##;
 
-fn raster_once(image: &Image, side: usize, dst: &mut [u8]) -> Duration {
+fn raster_once(image: &Image, side: usize, dst: &mut [u8], batch: usize) -> Duration {
     let stride = side * 4;
     let scale = side as f32 / 100.0;
     let start = Instant::now();
-    let mut rasterizer = Rasterizer::new();
-    rasterizer
-        .rasterize(image, 0.0, 0.0, scale, dst, side, side, stride)
-        .expect("large-image rasterization must succeed");
-    let elapsed = start.elapsed();
-    black_box(&dst[..]);
-    elapsed
+    for _ in 0..batch {
+        let mut rasterizer = Rasterizer::new();
+        rasterizer
+            .rasterize(image, 0.0, 0.0, scale, dst, side, side, stride)
+            .expect("large-image rasterization must succeed");
+        black_box(&dst[..]);
+    }
+    start.elapsed()
 }
 
-fn best_raster(image: &Image, side: usize, repeats: usize) -> Duration {
+fn best_raster(image: &Image, side: usize, batch: usize, repeats: usize) -> Duration {
     let stride = side * 4;
     let mut dst = vec![0u8; side * stride];
-    let mut best = Duration::MAX;
-    for _ in 0..repeats {
-        let t = raster_once(image, side, &mut dst);
-        if t < best {
-            best = t;
-        }
-    }
-    best
+    (0..repeats)
+        .map(|_| raster_once(image, side, &mut dst, batch))
+        .min()
+        .unwrap()
 }
 
 #[test]
@@ -234,28 +253,31 @@ fn bounded_work_raster_large_image_few_shapes() {
     let image = nanosvg_rs::parse(RASTER_SVG, "px", 96.0);
     assert!(image.shapes.len() <= 4);
     let max_side = 2048usize;
+    // Largest n side whose 8n side still fits under max_side (724).
+    let side_cap = (max_side as f64 / 8.0_f64.sqrt()).floor() as usize;
     let mut side = 256usize;
     loop {
-        let t = best_raster(&image, side, 2);
-        if t >= Duration::from_millis(6) || side >= max_side {
+        let t = best_raster(&image, side, 1, 2);
+        if t >= TARGET || side >= side_cap {
             break;
         }
-        side = (side * 2).min(max_side);
+        side = (side * 2).min(side_cap);
     }
-    let t_n = best_raster(&image, side, 3);
+    let (batch, t_n) = time_at_floor(1, |k| best_raster(&image, side, k, 3));
     assert!(
-        t_n >= Duration::from_millis(5),
+        t_n >= FLOOR,
         "raster side={side} must require at least 5 ms, got {:.3} ms",
         t_n.as_secs_f64() * 1e3
     );
     let side_8n = ((side as f64) * 8.0_f64.sqrt()).ceil() as usize;
     assert!(side_8n <= max_side && side_8n * side_8n > side * side * 7);
-    let t_8n = best_raster(&image, side_8n, 3);
+    let t_8n = best_raster(&image, side_8n, batch, 3);
     let ratio = t_8n.as_secs_f64() / t_n.as_secs_f64();
     println!(
-        "bounded-work raster shape=large_image_few_shapes side={} side_8n={} t_n_ms={:.3} t_8n_ms={:.3} ratio={:.2}",
+        "bounded-work raster shape=large_image_few_shapes side={} side_8n={} batch={} t_n_ms={:.3} t_8n_ms={:.3} ratio={:.2}",
         side,
         side_8n,
+        batch,
         t_n.as_secs_f64() * 1e3,
         t_8n.as_secs_f64() * 1e3,
         ratio
